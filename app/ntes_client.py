@@ -416,67 +416,78 @@ def _parse_rapidapi_response(train_no: str, body: dict) -> Optional[dict]:
 
 
 def _fetch_ntes(train_no: str, endpoint: str) -> Optional[dict]:
-    """Fetch from NTES — local only (cloud IPs are blocked by indianrail.gov.in)."""
+    """Fetch from NTES — local only (cloud IPs are blocked by indianrail.gov.in).
+    Tries subOpt=FindRunningInstance first (what the browser actually sends),
+    then falls back to subOpt=fullR (older parameter, still supported).
+    """
     try:
         session = requests.Session()
         session.headers.update(HEADERS)
 
-        home_url = "https://enquiry.indianrail.gov.in/mntes/"
-        session.get(home_url, timeout=NTES_TIMEOUT)
+        # Step 1: Visit homepage to get session cookies
+        session.get("https://enquiry.indianrail.gov.in/mntes/", timeout=NTES_TIMEOUT)
 
+        # Step 2: Get CSRF token (anti-bot one-time token)
         csrf_url = f"https://enquiry.indianrail.gov.in/mntes/GetCSRFToken?t={int(time.time() * 1000)}"
         r_csrf = session.get(csrf_url, timeout=NTES_TIMEOUT)
-
         csrf_data = {}
         if r_csrf.status_code == 200:
-            match = re.search(r"name='([^']+)'\s+value='([^']+)'", r_csrf.text)
-            if not match:
-                match = re.search(r'name="([^"]+)"\s+value="([^"]+)"', r_csrf.text)
-            if match:
-                csrf_data[match.group(1)] = match.group(2)
+            m = re.search(r"name='([^']+)'\s+value='([^']+)'", r_csrf.text)
+            if not m:
+                m = re.search(r'name="([^"]+)"\s+value="([^"]+)"', r_csrf.text)
+            if m:
+                csrf_data[m.group(1)] = m.group(2)
 
-        j_date = datetime.now().strftime("%d-%b-%Y")
-        tr_url = "https://enquiry.indianrail.gov.in/mntes/tr"
-        params = {
-            "opt": "TrainRunning",
-            "subOpt": "fullR",
-            "trainNo": train_no,
-            "jDate": j_date,
-            "date": "0",
-            "startDay": "0"
-        }
-        params.update(csrf_data)
+        tr_url  = "https://enquiry.indianrail.gov.in/mntes/tr"
+        j_date  = datetime.now().strftime("%d-%b-%Y")
+        y_date  = (datetime.now() - timedelta(days=1)).strftime("%d-%b-%Y")
 
-        resp = session.post(tr_url, data=params, timeout=NTES_TIMEOUT)
-        logger.info(f"[NTES] tr POST status: {resp.status_code} | length: {len(resp.text)}")
+        # Try both subOpts and both dates — stops at first good result
+        for sub_opt in ["FindRunningInstance", "fullR"]:
+            for jDate in [j_date, y_date]:
+                params = {
+                    "opt":      "TrainRunning",
+                    "subOpt":   sub_opt,
+                    "trainNo":  train_no,
+                    "jDate":    jDate,
+                    "date":     "0",
+                    "startDay": "0",
+                }
+                params.update(csrf_data)
 
-        if resp.status_code == 200 and len(resp.text) > 100:
-            result = _parse_ntes_text(train_no, resp.text)
-            if result and (not result.get("current_station") or result.get("current_station") == "Station Info Loaded"):
-                yesterday = datetime.now() - timedelta(days=1)
-                y_date = yesterday.strftime("%d-%b-%Y")
-                logger.info(f"[NTES] Trying yesterday's date ({y_date})...")
+                resp = session.post(tr_url, data=params, timeout=NTES_TIMEOUT)
+                logger.info(
+                    f"[NTES] POST subOpt={sub_opt} jDate={jDate} "
+                    f"→ HTTP {resp.status_code} ({len(resp.text)} chars)"
+                )
 
-                r_csrf_y = session.get(csrf_url, timeout=NTES_TIMEOUT)
-                csrf_data_y = {}
-                if r_csrf_y.status_code == 200:
-                    match_y = re.search(r"name='([^']+)'\s+value='([^']+)'", r_csrf_y.text)
-                    if not match_y:
-                        match_y = re.search(r'name="([^"]+)"\s+value="([^"]+)"', r_csrf_y.text)
-                    if match_y:
-                        csrf_data_y[match_y.group(1)] = match_y.group(2)
+                if resp.status_code != 200 or len(resp.text) < 100:
+                    continue
 
-                params_y = {**params, "jDate": y_date}
-                params_y.update(csrf_data_y)
-                resp_y = session.post(tr_url, data=params_y, timeout=NTES_TIMEOUT)
-                if resp_y.status_code == 200 and len(resp_y.text) > 100:
-                    result_y = _parse_ntes_text(train_no, resp_y.text)
-                    if result_y and result_y.get("current_station") and result_y.get("current_station") != "Station Info Loaded":
-                        return result_y
-            return result
+                result = _parse_ntes_text(train_no, resp.text)
+                if result and result.get("current_station") and \
+                        result.get("current_station") != "Station Info Loaded":
+                    logger.info(
+                        f"[NTES] ✅ subOpt={sub_opt} jDate={jDate} "
+                        f"→ {result.get('current_station')}"
+                    )
+                    return result
+
+                # Refresh CSRF for next iteration (token is single-use)
+                r_csrf2 = session.get(csrf_url, timeout=NTES_TIMEOUT)
+                csrf_data = {}
+                if r_csrf2.status_code == 200:
+                    m2 = re.search(r"name='([^']+)'\s+value='([^']+)'", r_csrf2.text)
+                    if not m2:
+                        m2 = re.search(r'name="([^"]+)"\s+value="([^"]+)"', r_csrf2.text)
+                    if m2:
+                        csrf_data[m2.group(1)] = m2.group(2)
+
+        logger.info(f"[NTES] All subOpts and dates exhausted for train {train_no}")
     except Exception as e:
         logger.info(f"[NTES] Error fetching live status: {e}")
     return None
+
 
 
 def _fetch_erail(train_no: str) -> Optional[dict]:
