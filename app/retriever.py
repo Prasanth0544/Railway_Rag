@@ -17,6 +17,7 @@ import chromadb  # type: ignore[import-untyped]
 from langchain_core.documents import Document  # type: ignore[import-untyped]
 
 # Force UTF-8 for Windows console (prevents emoji UnicodeEncodeError)
+from app.ranking import _reciprocal_rank_fusion
 from app.logger import get_logger
 logger = get_logger("app.retriever")
 
@@ -132,41 +133,6 @@ def _expand_railway_synonyms(query: str) -> str:
     result = query
     for pattern, expansion in _RAILWAY_SYNONYMS.items():
         result = _re.sub(pattern, expansion, result, flags=_re.IGNORECASE)
-    return result
-
-
-# ─────────────────────────────────────────────
-# RECIPROCAL RANK FUSION (RRF)
-# ─────────────────────────────────────────────
-
-def _reciprocal_rank_fusion(
-    ranked_lists: list[list[Document]], k: int = 60
-) -> list[Document]:
-    """
-    Merge multiple ranked document lists using Reciprocal Rank Fusion.
-    Each doc's score = sum(1 / (k + rank)) across all lists it appears in.
-    Docs found by multiple retrieval methods (vector + keyword + exact)
-    get boosted to the top.
-    """
-    scores: dict[str, float] = {}
-    doc_map: dict[str, Document] = {}
-
-    for ranked_list in ranked_lists:
-        for rank, doc in enumerate(ranked_list):
-            doc_id = doc.page_content[:100]  # use content prefix as dedup key
-            scores[doc_id] = scores.get(doc_id, 0.0) + 1.0 / (k + rank + 1)
-            # Keep the doc with the highest individual relevance_score
-            existing = doc_map.get(doc_id)
-            if existing is None or doc.metadata.get("relevance_score", 0) > existing.metadata.get("relevance_score", 0):
-                doc_map[doc_id] = doc
-
-    sorted_ids = sorted(scores, key=lambda x: scores[x], reverse=True)
-    result = []
-    for doc_id in sorted_ids:
-        doc = doc_map[doc_id]
-        # Inject the RRF score into metadata for transparency
-        doc.metadata["rrf_score"] = round(scores[doc_id], 6)
-        result.append(doc)
     return result
 
 
@@ -824,14 +790,7 @@ class UnifiedRetriever:
         semantic_docs = [doc for doc, _ in all_results[: self.top_k]]
 
         # --- Step 6: Merge via Reciprocal Rank Fusion & Deduplicate ---
-        fused_docs = _reciprocal_rank_fusion([exact_docs, keyword_docs, semantic_docs])
-        deduped_docs = []
-        seen_content = set()
-        for doc in fused_docs:
-            snippet = doc.page_content[:100]
-            if snippet not in seen_content:
-                seen_content.add(snippet)
-                deduped_docs.append(doc)
+        deduped_docs = _reciprocal_rank_fusion([exact_docs, keyword_docs, semantic_docs])
 
         # --- Step 6b + 7 + 9: Train Validation (all checks in one stage) ---
         # Check 1: Both queried stations present in doc
