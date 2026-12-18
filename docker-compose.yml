@@ -9,8 +9,10 @@ services:
     environment:
       - GOOGLE_API_KEY=${GOOGLE_API_KEY}
       - LLM_PROVIDER=gemini
+      - RAILWAY_DATABASE_URL=${RAILWAY_DATABASE_URL:-}
       - GEMINI_MODEL=gemini-3.6-flash
     volumes:
       - ./chroma_db:/app/chroma_db
       - ./data:/app/data
     restart: unless-stopped
+

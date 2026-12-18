@@ -635,7 +635,7 @@ async def ask_question_smart(request: QuestionRequest, raw_request: Request):
     """
     Intelligent intent-routed RAG endpoint.
     Classifies the user's question first:
-      - STATIC: Retrieves relevant documents from ChromaDB, queries LLM.
+      - STATIC: Prefer exact PostgreSQL timetables, otherwise search ChromaDB.
       - LIVE: Fetches real-time status from NTES, queries LLM.
       - HYBRID: Fetches both NTES status and ChromaDB docs, merges them, queries LLM.
     Streams the output token-by-token.
@@ -648,10 +648,7 @@ async def ask_question_smart(request: QuestionRequest, raw_request: Request):
     from app.pnr_client import get_pnr_status, format_pnr_status_for_llm
     from app import key_manager as _km
 
-    try:
-        _ensure_rag_chain()
-    except RuntimeError as e:
-        raise HTTPException(status_code=503, detail=str(e))
+    from app.timetable import lookup, valid_docs, valid_live
 
     # Get session key (fallback to client IP)
     client_ip = raw_request.client.host if raw_request.client else "unknown"
@@ -671,8 +668,16 @@ async def ask_question_smart(request: QuestionRequest, raw_request: Request):
                 return
 
 
-            # Response cache check (Phase 6B) - serve cached STATIC answers instantly
-            cached = _get_cached_response(question)
+            # Classify before checking the cache so live and timetable queries bypass it.
+            intent_res = classify_intent(question)
+            intent = intent_res["intent"]
+            train_no = intent_res["train_no"]
+            category = intent_res["intent_category"]
+            cacheable = (intent == "STATIC" and not intent_res.get("is_pnr")
+                         and category not in ("BETWEEN_STATIONS", "SCHEDULE_QUERY")
+                         and session_key not in _session_last_train
+                         and not _session_history.get(session_key))
+            cached = _get_cached_response(question) if cacheable else None
             if cached:
                 logger.debug(f"[CACHE HIT] Serving cached response for: {question[:60]}")
                 yield f"data: {json.dumps(cached['meta'])}\n\n"
@@ -681,13 +686,6 @@ async def ask_question_smart(request: QuestionRequest, raw_request: Request):
                 yield f"data: {json.dumps({'type': 'done', 'response_time_ms': elapsed_ms, 'cached': True})}\n\n"
                 return
 
-            # 1. Classify intent - railway queries (closed-domain guardrail)
-
-            intent_res = classify_intent(question)
-            intent = intent_res["intent"]
-            train_no = intent_res["train_no"]
-
-            # Instant handling for off-topic non-railway queries
             if intent == "OUT_OF_DOMAIN":
                 meta = {
                     "type": "meta",
@@ -715,7 +713,7 @@ async def ask_question_smart(request: QuestionRequest, raw_request: Request):
                 return
 
             # If train number isn't explicitly mentioned, try to load it from the session context
-            if not train_no:
+            if not train_no and category != "BETWEEN_STATIONS":
                 train_no = _session_last_train.get(session_key)
                 if train_no:
                     # Enrich intent details
@@ -738,6 +736,7 @@ async def ask_question_smart(request: QuestionRequest, raw_request: Request):
 
             # 2. Retrieve data based on intent
             docs = []
+            sql_rows = []
             live_status = None
             live_context = ""
             sources = []
@@ -748,8 +747,8 @@ async def ask_question_smart(request: QuestionRequest, raw_request: Request):
 
             if is_pnr and pnr_val:
                 try:
-                    pnr_status = get_pnr_status(pnr_val)
-                    if pnr_status.get("success"):
+                    pnr_status = await asyncio.to_thread(get_pnr_status, pnr_val)
+                    if valid_live(pnr_status, "pnr", pnr_val):
                         live_context = format_pnr_status_for_llm(pnr_status)
                         sources.insert(0, {
                             "type": "pnr_status",
@@ -768,33 +767,40 @@ async def ask_question_smart(request: QuestionRequest, raw_request: Request):
                         if retrieved_train:
                             _session_last_train[session_key] = retrieved_train
                     else:
-                        warnings.append(f"PNR status fetch failed: {pnr_status.get('error')}")
-                        live_context = f"[!] LIVE PNR STATUS UNAVAILABLE: {pnr_status.get('error')}"
-                except Exception as exc:
-                    warnings.append(f"PNR status fetch failed due to error: {str(exc)}")
-                    live_context = f"[!] LIVE PNR STATUS UNAVAILABLE due to error: {str(exc)}"
+                        warnings.append("No matching PNR evidence available.")
+                except Exception:
+                    warnings.append("PNR provider unavailable.")
             else:
                 # Determine static retrieval
                 needs_static = (intent in ("STATIC", "HYBRID"))
                 # Determine live status fetch
                 needs_live = (intent in ("LIVE", "HYBRID")) and train_no is not None
 
-                # Executing static retrieval if needed
                 if needs_static:
-                    # Append train number to retrieval question if it's not present in original query
-                    query_for_retrieval = question
-                    if train_no and train_no not in question:
-                        query_for_retrieval = f"{question} train {train_no}"
-                    
-                    docs = rag_chain.retriever.retrieve(query_for_retrieval, intent_category=intent_res.get("intent_category", ""))
-                    from app.rag import get_sources
-                    sources = get_sources(docs)
+                    sql_rows, notice = await asyncio.to_thread(lookup, question, intent_res)
+                    if notice:
+                        warnings.append(notice)
+                    if sql_rows:
+                        sources = [{"type": "postgres_route", "train_no": row["train_no"],
+                                    "variant": row["variant"], "source": "PostgreSQL"}
+                                   for row in sql_rows]
+                    else:
+                        await asyncio.to_thread(_ensure_rag_chain)
+                        query = question
+                        if train_no and train_no not in question:
+                            query = f"{question} train {train_no}"
+                        candidates = await asyncio.to_thread(
+                            rag_chain.retriever.retrieve, query, intent_category=category)
+                        docs = valid_docs(candidates, train_no if category in
+                                          ("SCHEDULE_QUERY", "HYBRID") else None)
+                        from app.rag import get_sources
+                        sources = get_sources(docs)
 
                 # Executing live status fetch if needed
                 if needs_live:
                     try:
-                        live_status = get_train_running_status(train_no)
-                        if live_status.get("success"):
+                        live_status = await asyncio.to_thread(get_train_running_status, train_no)
+                        if valid_live(live_status, "train_no", train_no):
                             live_context = format_live_status_for_llm(live_status)
                             # Add a special LIVE source entry
                             sources.insert(0, {
@@ -808,16 +814,17 @@ async def ask_question_smart(request: QuestionRequest, raw_request: Request):
                                 "fetched_at": live_status.get("fetched_at", "")
                             })
                         else:
-                            warnings.append(f"Live status fetch failed: {live_status.get('error')}")
-                    except Exception as exc:
-                        warnings.append(f"Live status fetch failed due to error: {str(exc)}")
+                            warnings.append("No matching live train evidence available.")
+                    except Exception:
+                        warnings.append("Live status provider unavailable.")
 
-                # Fallback if live status was needed but failed / was not found
-                if needs_live and not live_context:
-                    live_context = (
-                        f"[!] LIVE RUNNING STATUS UNAVAILABLE for train {train_no or 'unknown'}.\n"
-                        "Please rely on static scheduled timetable database details only.\n"
-                    )
+                if needs_live and not live_context and docs:
+                    live_context = "Live status unavailable. Label all timetable data as scheduled."
+
+            evidence_count = len(docs) + len(sql_rows)
+            evidence_types = (["postgresql"] if sql_rows else ["chromadb"] if docs else [])
+            if live_context.strip() and any(src["type"] in ("pnr_status", "live_status") for src in sources):
+                evidence_types.append("live")
 
             # Compute avg relevance score
             scores = [s["relevance_score"] for s in sources if isinstance(s.get("relevance_score"), (int, float))]
@@ -829,7 +836,8 @@ async def ask_question_smart(request: QuestionRequest, raw_request: Request):
                 "intent": intent,
                 "confidence": intent_res["confidence"],
                 "train_no": train_no,
-                "num_documents_retrieved": len(docs),
+                "num_documents_retrieved": evidence_count,
+                "evidence_types": evidence_types,
                 "avg_relevance_score": avg_score,
                 "sources": sources,
                 "warnings": warnings,
@@ -838,24 +846,36 @@ async def ask_question_smart(request: QuestionRequest, raw_request: Request):
             }
             yield f"data: {json.dumps(meta)}\n\n"
 
+            if not evidence_types:
+                message = ("I could not verify live data for this request. Check the number and try again."
+                           if is_pnr or intent in ("LIVE", "HYBRID") else ERROR_MESSAGES["no_results"])
+                yield "data: " + json.dumps({"type": "token", "token": message}) + "\n\n"
+                yield "data: " + json.dumps({"type": "done", "response_time_ms":
+                                            round((time.time() - t0) * 1000, 1)}) + "\n\n"
+                return
+
             # 3. Format prompt context
             from app.rag import SYSTEM_PROMPT, HUMAN_PROMPT
             from langchain_core.prompts import ChatPromptTemplate
             from app.rag import smart_format_docs
 
-            static_context = smart_format_docs(docs, query=request.question, intent=intent, intent_category=intent_res.get("intent_category", "")) if docs else "No static database context."
-
-            # Merge static + live contexts into final prompt context
-            context_parts = []
-            if live_context:
-                context_parts.append(live_context)
-            if static_context:
-                context_parts.append(f"=== DATABASE RULES/TIMETABLES (STATIC) ===\n{static_context}")
+            static_context = ""
+            if sql_rows:
+                static_context = (
+                    "PostgreSQL timetable snapshot. Use only the returned schedule facts. "
+                    "Show train numbers and station codes exactly as stored. Times are scheduled. "
+                    "Never infer operating dates, live status or availability. "
+                    "One variant per train, at most 20 matching trains. "
+                    + json.dumps(sql_rows, ensure_ascii=False)
+                )
+            elif docs:
+                static_context = smart_format_docs(docs, query=question, intent=intent,
+                                                   intent_category=category)
 
             # Inject conversation history for multi-turn context
             history = _session_history.get(session_key, [])
             history_context = ""
-            if history:
+            if history and not sql_rows:
                 history_lines = []
                 for h in history[-_HISTORY_MAX_TURNS:]:
                     history_lines.append(f"User: {h['q']}")
@@ -971,12 +991,12 @@ async def ask_question_smart(request: QuestionRequest, raw_request: Request):
                     intent=intent,
                     confidence=intent_res["confidence"],
                     train_no=train_no,
-                    num_docs=len(docs),
+                    num_docs=evidence_count,
                     avg_score=avg_score,
                     response_time_ms=elapsed_ms,
                     source="smart",
                     live_api_used=(intent in ("LIVE", "HYBRID") and train_no is not None),
-                    live_api_success=bool(live_status and live_status.get("success")),
+                    live_api_success="live" in evidence_types,
                     validation_warnings=validation_warnings,
                 )
             except Exception:
@@ -997,7 +1017,7 @@ async def ask_question_smart(request: QuestionRequest, raw_request: Request):
                 pass
 
             # Cache STATIC responses for future re-use (Phase 6B)
-            if intent == "STATIC" and full_answer and not validation_warnings:
+            if cacheable and intent == "STATIC" and full_answer and not validation_warnings:
                 _set_cached_response(question, meta, full_answer)
 
             yield f"data: {json.dumps({'type': 'done', 'response_time_ms': elapsed_ms, 'validation_warnings': validation_warnings})}\n\n"
@@ -1445,4 +1465,3 @@ async def feedback_summary():
         return summary or {"total": 0, "message": "No feedback yet"}
     except Exception as e:
         return {"error": str(e)}
-

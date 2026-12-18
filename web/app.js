@@ -442,6 +442,7 @@ function buildTicketCard(s) {
 }
 
 const TYPE_LABEL = {
+  postgres_route: 'PostgreSQL timetable',
   train:       '🚆 Train',
   train_route: '🗺 Route',
   station:     '🏠 Station',
@@ -1759,3 +1760,4 @@ questionInput.addEventListener('keydown', (e) => {
     hideSuggestions();
   }
 });
+

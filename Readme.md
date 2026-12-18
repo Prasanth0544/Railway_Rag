@@ -329,29 +329,40 @@ Full interactive docs at: **http://localhost:8000/docs**
 
 ## Architecture
 
-```
-User Query
-    │
-    ▼
-Intent Classifier (11 categories)
-    │
-    ▼
-Smart Context Builder ──► ChromaDB (5 collections, 35k docs)
-    │                            ↕ gemini-embedding-001 (3072d)
-    ▼
-LLM (Gemini / OpenRouter / LM Studio)
-    │
-    ▼
-SSE Stream ──► Frontend (index.html)
-    │
-    ├──► MongoDB Atlas
-    │      ├── query_logs
-    │      └── feedback
-    │
-    └──► Admin Dashboard (admin.html)
+The web client uses POST `/ask/smart`. The older `/ask` and `/ask/stream` endpoints keep their original retrieval behavior.
+
+```mermaid
+flowchart TD
+    Q[User question] --> I{Intent classification}
+    I -->|Structured| P[PostgreSQL timetable]
+    I -->|Semantic| C[ChromaDB retrieval and rank fusion]
+    I -->|Live| L[Running status or PNR API]
+    P -->|Unavailable or no match| C
+    P --> V{Validate evidence}
+    C --> V
+    L --> V
+    V -->|Usable evidence| G[LLM generation]
+    V -->|No evidence| U[Explain unavailable data]
+    G --> A[Stream answer and sources]
 ```
 
----
+Hybrid questions can use both ChromaDB and live evidence. The server checks stop order and route variant, filters blank or conflicting timetable documents and checks live identifiers. These checks cannot guarantee a correct generated answer. Inspect `evidence_types` and `warnings` in the SSE metadata. SQL and live answers bypass the static response cache.
+
+### Optional PostgreSQL timetable
+
+1. Install dependencies with `python -m pip install -r requirements.txt`. Use a dedicated PostgreSQL database. Set the environment variable `RAILWAY_DATABASE_URL` for the importer and server. Keep credentials outside Git.
+2. Supply a UTF-8 CSV with `train_number` and a JSON `stops` array, as used by `scripts/embed_routes.py`. The full timetable CSV is external. Example synthetic data for testing follows.
+
+```csv
+train_number,stops
+09999,"[{""station_code"":""BZA"",""departure"":""12:00""},{""station_code"":""HYB"",""arrival"":""18:00""}]"
+```
+
+3. Run `python -m scripts.import_timetable data/train_route_decoded.csv` from the repository root. This **replaces all railway_stops rows** in one transaction. Invalid or empty input rolls back. The importer needs table creation and write permissions. For serving, use a separate role with SELECT access.
+4. Restart the app. Try “Trains from BZA to HYB” or “Schedule of 09999” using the sample. Look for `postgresql` in the stream. Station codes and unique exact names or aliases use the local station dictionary. Other wording may use ChromaDB.
+5. Run `python -m unittest discover -s tests -p 'test_*.py'` from the project root. Provider and connection calls in endpoint tests are simulated.
+
+The pair query returns up to 20 distinct train numbers, one matching variant per train. Numbered schedules use the first imported variant. The snapshot does not establish service on a specific date, availability or actual delays. Leave the URL blank to keep using ChromaDB for static questions. MongoDB still handles analytics and feedback.
 
 ## License
 

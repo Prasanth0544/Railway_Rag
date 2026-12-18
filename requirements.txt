@@ -28,3 +28,7 @@ beautifulsoup4                  # HTML scraper for PNR fallback (pnr_client.py)
 # ── Multi-Modal (Gemini Vision) ───────────────────────
 google-genai                    # New unified Gemini SDK (replaces deprecated google-generativeai)
 Pillow                          # Image processing for multi-modal uploads (PNG/JPG/WEBP)
+
+
+psycopg[binary]>=3.1,<4
+requests
